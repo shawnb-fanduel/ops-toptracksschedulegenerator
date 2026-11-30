@@ -480,9 +480,17 @@ JP</textarea>
 	function getLowPriorityRegionCodes() { return getCodeList('inputLowPriorityRegionCodes'); }
 
 	// Check if a track code matches any region code
-	function isTrackInLowPriorityRegion(trackCode, regionCodes) {
+	// Also matches the track NAME's region prefix ("AU - Bendigo", "JP - Tokyo"),
+	// since track codes like Bendigo's don't necessarily contain "AU".
+	function nameHasRegionPrefix(trackName, codes) {
+		const m = (trackName || '').trim().toUpperCase().match(/^([A-Z0-9]{2,3})\s*[-–:]/);
+		return !!m && codes.includes(m[1]);
+	}
+
+	function isTrackInLowPriorityRegion(trackCode, regionCodes, trackName) {
 		const upperTrackCode = trackCode.toUpperCase();
-		return regionCodes.some(region => upperTrackCode.includes(region));
+		return regionCodes.some(region => upperTrackCode.includes(region)) ||
+			nameHasRegionPrefix(trackName, regionCodes);
 	}
 
 	// Parse handle from string to number
@@ -698,18 +706,46 @@ JP</textarea>
 	// Close empty stretches in each slot by bringing the next track in that slot
 	// onto the page early. Only start times move - end times never do, so no
 	// track runs past its last post. A slot with nothing booked stays empty.
-	function fillEmptyStretches(slots, scheduleStart) {
-		slots.forEach(bookings => {
-			bookings.sort((a, b) => a.start - b.start);
-			let cursor = scheduleStart.getTime();
-			bookings.forEach(item => {
-				if (item.start.getTime() > cursor) {
-					item.start = new Date(cursor);
-					item.filledEarly = true;
-				}
-				cursor = Math.max(cursor, item.end.getTime());
+	//
+	// Works on the page as a whole, not slot by slot: whenever fewer than
+	// NUM_SLOTS tracks are on the page, the BEST-ranked upcoming track (draft
+	// order) is pulled onto the page early, as long as that never pushes the page
+	// over NUM_SLOTS. Slots are then re-labelled. This way early/filler airtime
+	// goes to high-handle tracks (e.g. Parx) instead of whichever track happened
+	// to be first in an otherwise empty slot (e.g. a 🔻 AU track).
+	function fillEmptyStretches(schedule, scheduleStart, scheduleEnd, rankOf) {
+		const STEP = 15 * 60000;
+		const startMs = scheduleStart.getTime();
+		const endMs = scheduleEnd.getTime();
+		const occupancy = (t, skip) => schedule.filter(i =>
+			i !== skip && i.start.getTime() <= t && t < i.end.getTime()).length;
+
+		for (let t = startMs; t < endMs; t += STEP) {
+			while (occupancy(t) < NUM_SLOTS) {
+				const candidates = schedule
+					.filter(x => x.start.getTime() > t)
+					.sort((a, b) => rankOf(a.track) - rankOf(b.track));
+				const pick = candidates.find(x => {
+					for (let tau = t; tau < x.start.getTime(); tau += STEP) {
+						if (occupancy(tau, x) >= NUM_SLOTS) return false;
+					}
+					return true;
+				});
+				if (!pick) break;
+				pick.start = new Date(t);
+				pick.filledEarly = true;
+			}
+		}
+
+		// Re-label slots: sweep in start order, reuse the lowest free slot
+		const freeAt = Array(NUM_SLOTS).fill(-Infinity);
+		[...schedule].sort((a, b) => a.start - b.start || rankOf(a.track) - rankOf(b.track))
+			.forEach(item => {
+				let s = freeAt.findIndex(f => f <= item.start.getTime());
+				if (s === -1) s = freeAt.indexOf(Math.min(...freeAt));
+				item.slot = s + 1;
+				freeAt[s] = item.end.getTime();
 			});
-		});
 	}
 
 	function processSchedule(data, startTimeStr, endTimeStr) {
@@ -730,7 +766,8 @@ JP</textarea>
 			const isRequired = requiredTrackCodes.includes(trackCode);
 			const isHighPriorityBoost = highPriorityBoostTrackCodes.includes(trackCode);
 			const isLowPriority = lowPriorityTrackCodes.includes(trackCode) ||
-				isTrackInLowPriorityRegion(trackCode, lowPriorityRegionCodes);
+				nameHasRegionPrefix(track['TVG Track Name'], lowPriorityTrackCodes) ||
+				isTrackInLowPriorityRegion(trackCode, lowPriorityRegionCodes, track['TVG Track Name']);
 			const isEnabledInFile = (track['Active'] || '').toLowerCase() === 'enabled';
 
 			// SCORE: square root of handle relative to the top track (0..1).
@@ -924,7 +961,8 @@ JP</textarea>
 
 		// Keep every slot filled from the start of the day onward
 		if (fillEmpty) {
-			fillEmptyStretches(slots, scheduleStart);
+			const rankByCode = Object.fromEntries(tracks.map((t, i) => [t.code, i]));
+			fillEmptyStretches(schedule, scheduleStart, scheduleEnd, t => rankByCode[t.code] ?? 1e9);
 		}
 
 		// Coverage flags - only set when races are actually missed
