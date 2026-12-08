@@ -204,7 +204,7 @@
 	<main class="container">
 		<div class="header">
 			<h1>🏇📅  Top Tracks Schedule Builder</h1>
-			<p>Optimized lineup for maximum engagement v0.8.0</p>
+			<p>Optimized lineup for maximum engagement v0.9.0</p>
 		</div>
 		<article>
 			<header>
@@ -331,6 +331,7 @@ JP</textarea>
 					</label>
 					<small>Any track code containing these strings picks last. Useful for entire regions/countries</small>
 				</div>
+
 			</div>
 		</details>
 			<button onclick="generateSchedule()">🎯 Generate Schedule</button>
@@ -673,6 +674,8 @@ JP</textarea>
 
 	// Minutes of actual racing (first post → last post) a placement covers
 	function racingMinutesCovered(placement, track) {
+		// A next-day track has no races today - any time on the page counts
+		if (track.isNextDay) return Math.max(0, (placement.end - placement.start) / 60000);
 		const a = Math.max(placement.start.getTime(), track.earliestStart.getTime());
 		const b = Math.min(placement.end.getTime(), track.lastPost.getTime());
 		return Math.max(0, (b - a) / 60000);
@@ -685,6 +688,8 @@ JP</textarea>
 		let best = null;
 		slots.forEach((bookings, i) => {
 			findGapsInSlot(bookings, track.wantStart, track.wantEnd).forEach(gap => {
+				// Next-day tracks stay on through the end of the schedule
+				if (track.isNextDay && gap.end.getTime() !== track.wantEnd.getTime()) return;
 				const duration = (gap.end - gap.start) / 60000;
 				// Must get more than the flat minimum AND some real racing, not just lead time
 				if (duration < MIN_SCHEDULE_DURATION_MINUTES) return;
@@ -699,7 +704,7 @@ JP</textarea>
 		});
 		if (!best) return null;
 		const racingMinutes = Math.max(1, (track.lastPost - track.earliestStart) / 60000);
-		if (!track.isRequired && best.covered < racingMinutes * minCoverage) return null;
+		if (!track.isRequired && !track.isNextDay && best.covered < racingMinutes * minCoverage) return null;
 		return best;
 	}
 
@@ -816,40 +821,6 @@ JP</textarea>
 			return;
 		}
 
-		// Tiers decide who gets first pick when tracks compete for the same time.
-		// Tier 0 (⭐): required / boosted / handle above your threshold.
-		// Tier 1: everyone else.
-		// Tier 2 (🔻): your AU/JP-style penalized tracks.
-		// Within a tier, higher score picks first. Time no longer needs to be part
-		// of the score: every track is pinned to its own racing window below.
-		function trackTier(t) {
-			if (t.isLowPriority) return 2;
-			if (t.isHighPriority) return 0;
-			return 1;
-		}
-
-		tracks.sort((a, b) => {
-			const tierDiff = trackTier(a) - trackTier(b);
-			if (tierDiff !== 0) return tierDiff;
-			return b.score - a.score;
-		});
-
-		// DRAFT ORDER
-		// ▲/▼ swap two entries here and the whole schedule re-runs from scratch.
-		// Tracks not in the saved order yet (e.g. one you just added from the
-		// Disabled card) are slotted in at their natural position, not dumped last.
-		if (manualDraftOrder && manualDraftOrder.length > 0) {
-			const present = new Set(tracks.map(t => t.code));
-			const order = manualDraftOrder.filter(code => present.has(code));
-			tracks.forEach((t, naturalIndex) => {
-				if (!order.includes(t.code)) order.splice(Math.min(naturalIndex, order.length), 0, t.code);
-			});
-			const byCode = Object.fromEntries(tracks.map(t => [t.code, t]));
-			tracks.length = 0;
-			order.forEach(code => tracks.push(byCode[code]));
-		}
-		manualDraftOrder = tracks.map(t => t.code);
-
 		// Set up schedule boundaries using the most common calendar date
 		const dateCounts = {};
 		tracks.forEach(track => {
@@ -877,6 +848,16 @@ JP</textarea>
 		// Each track's wanted window: lead time before first post → last post
 		// (+15 min for ⭐ tracks), rounded out to quarter hours, clipped to the day.
 		function setWantedWindow(track) {
+			// Next-day track (first post is after this schedule ends, e.g. Hong
+			// Kong overnight): it goes on at the END of today so customers can bet
+			// ahead. It runs to the schedule end, and ▲ lets it start earlier.
+			track.isNextDay = track.earliestStart >= scheduleEnd;
+			if (track.isNextDay) {
+				track.wantStart = new Date(scheduleStart);
+				track.wantEnd = new Date(scheduleEnd);
+				return;
+			}
+
 			let wantStart = roundDownToQuarter(new Date(track.earliestStart.getTime() - leadMinutes * 60000));
 			if (wantStart < scheduleStart) wantStart = new Date(scheduleStart);
 
@@ -889,6 +870,44 @@ JP</textarea>
 			track.wantEnd = wantEnd;
 		}
 		allTracksData.forEach(setWantedWindow);
+
+		// Tiers decide who gets first pick when tracks compete for the same time.
+		// Tier 0 (⭐): required / boosted / handle above your threshold.
+		// Tier 1: everyone else.
+		// Tier 2 (🔻): your AU/JP-style penalized tracks.
+		// Within a tier, higher score picks first. Time no longer needs to be part
+		// of the score: every track is pinned to its own racing window below.
+		// Tier 3: next-day tracks - they pick last by default, so they only fill
+		// the end of the day until you ▲ them.
+		function trackTier(t) {
+			if (t.isNextDay) return 3;
+			if (t.isLowPriority) return 2;
+			if (t.isHighPriority) return 0;
+			return 1;
+		}
+
+		tracks.sort((a, b) => {
+			const tierDiff = trackTier(a) - trackTier(b);
+			if (tierDiff !== 0) return tierDiff;
+			return b.score - a.score;
+		});
+
+		// DRAFT ORDER
+		// ▲/▼ swap two entries here and the whole schedule re-runs from scratch.
+		// Tracks not in the saved order yet (e.g. one you just added from the
+		// Disabled card) are slotted in at their natural position, not dumped last.
+		if (manualDraftOrder && manualDraftOrder.length > 0) {
+			const present = new Set(tracks.map(t => t.code));
+			const order = manualDraftOrder.filter(code => present.has(code));
+			tracks.forEach((t, naturalIndex) => {
+				if (!order.includes(t.code)) order.splice(Math.min(naturalIndex, order.length), 0, t.code);
+			});
+			const byCode = Object.fromEntries(tracks.map(t => [t.code, t]));
+			tracks.length = 0;
+			order.forEach(code => tracks.push(byCode[code]));
+		}
+		manualDraftOrder = tracks.map(t => t.code);
+
 
 		const slots = Array(NUM_SLOTS).fill(null).map(() => []);
 		const schedule = [];
@@ -967,8 +986,9 @@ JP</textarea>
 
 		// Coverage flags - only set when races are actually missed
 		schedule.forEach(item => {
-			item.startedLate = item.start > item.track.earliestStart;
-			item.endedEarly = item.end < item.track.lastPost;
+			const early = item.track.isNextDay;
+			item.startedLate = !early && item.start > item.track.earliestStart;
+			item.endedEarly = !early && item.end < item.track.lastPost;
 		});
 
 		// Sort schedule by start time, then by slot
@@ -1012,7 +1032,9 @@ JP</textarea>
 				const racing = Math.max(1, (item.track.lastPost - item.track.earliestStart) / 60000);
 				notes.push(`ⓘ Partial coverage: ${Math.round(covered / racing * 100)}% of races`);
 			}
-			if (item.filledEarly) {
+			if (item.track.isNextDay) {
+				notes.push(`ⓘ On ahead of tomorrow's races (first post ${formatDateTime(item.track.earliestStart)}). ▲ for earlier`);
+			} else if (item.filledEarly) {
 				notes.push('ⓘ On page early to keep the slot filled');
 			}
 			scheduleHTML += `
@@ -1043,13 +1065,19 @@ JP</textarea>
 			`;
 			lastUnschedulableTracks.forEach(track => {
 				const code = track.code;
+				const outsideWindow = racesOutsideSchedule(track);
+				const reason = track.isNextDay
+					? 'ⓘ Races tomorrow - page is full at the end of today. Press ▲ to give it time'
+					: outsideWindow
+					? `ⓘ Races are outside this schedule (${formatDateTime(currentScheduleStart)} - ${formatTime(currentScheduleEnd)}) - change start/end time`
+					: 'ⓘ No slot this run - page is full';
 				scheduleHTML += `
 					<div class="track-slot no-slot">
 						<div class="track-name">${track.name}${track.isHighPriority ? ' ⭐' : ''}${track.isHighPriorityBoost ? ' ⬆️' : ''}${track.isLowPriority ? ' 🔻' : ''}${track.isAddedFromDisabled ? ' ➕' : ''}
 							<br><small style="font-weight:400">${code}</small></div>
 						<div class="track-time">
-							Races ${formatDateTime(track.earliestStart)} - ${formatTime(track.lastPost)}
-							<br><small class="track-note">ⓘ No slot this run</small>
+							Races ${formatDateTime(track.earliestStart)} - ${formatDateTime(track.lastPost)}
+							<br><small class="track-note">${reason}</small>
 						</div>
 						<div class="track-handle">$${track.handle.toLocaleString('en-US', {
 							minimumFractionDigits: 2,
@@ -1122,6 +1150,15 @@ JP</textarea>
 		suppressScrollOnRender = false;
 	}
 
+	// True when none of a track's races fall inside the current schedule window
+	// (e.g. Hong Kong's first post is after this schedule's end time)
+	function racesOutsideSchedule(t) {
+		if (t.isNextDay) return false;
+		return t.wantEnd <= t.wantStart ||
+			t.earliestStart >= currentScheduleEnd ||
+			t.lastPost <= currentScheduleStart;
+	}
+
 	// Move a track up or down in the DRAFT ORDER - who gets first pick of a slot -
 	// and then recalculate the entire schedule from scratch.
 	function moveTrack(trackCode, direction) {
@@ -1130,21 +1167,49 @@ JP</textarea>
 		const idx = manualDraftOrder.indexOf(trackCode);
 		if (idx === -1) return;
 
-		const swapIdx = direction === 'earlier' ? idx - 1 : idx + 1;
-		if (swapIdx < 0 || swapIdx >= manualDraftOrder.length) {
-			alert(direction === 'earlier'
-				? 'This track already has first pick of a slot.'
-				: 'This track already has last pick of a slot.');
+		const me = allTracksData.find(t => t.code === trackCode);
+
+		// A track whose races fall outside the schedule window can't be placed
+		// no matter where it sits in the draft order
+		if (me && racesOutsideSchedule(me)) {
+			alert(`${me.name} races ${formatDateTime(me.earliestStart)} - ${formatDateTime(me.lastPost)}, ` +
+				`which is outside this schedule (${formatDateTime(currentScheduleStart)} - ${formatDateTime(currentScheduleEnd)}). ` +
+				`Moving it won't help - change the start/end time instead.`);
 			return;
 		}
 
-		const tmp = manualDraftOrder[idx];
-		manualDraftOrder[idx] = manualDraftOrder[swapIdx];
-		manualDraftOrder[swapIdx] = tmp;
-
+		// Keep moving one place at a time until THIS track's own slot/time
+		// actually changes. Swapping with a track that doesn't compete for the
+		// same time changes nothing, so one press = one visible change.
+		const placementKey = () => {
+			const item = currentSchedule.find(i => i.track.code === trackCode);
+			return item ? `${item.start.getTime()}-${item.end.getTime()}` : 'none';
+		};
+		const before = placementKey();
+		const originalOrder = [...manualDraftOrder];
+		const step = direction === 'earlier' ? -1 : 1;
+		let i = idx;
 		suppressScrollOnRender = true;
-		processSchedule(lastCsvData, lastStartTimeStr, lastEndTimeStr);
+		while (true) {
+			const j = i + step;
+			if (j < 0 || j >= manualDraftOrder.length) break;
+			[manualDraftOrder[i], manualDraftOrder[j]] = [manualDraftOrder[j], manualDraftOrder[i]];
+			i = j;
+			processSchedule(lastCsvData, lastStartTimeStr, lastEndTimeStr);
+			if (placementKey() !== before) break;
+		}
 		suppressScrollOnRender = false;
+
+		if (placementKey() === before) {
+			// Nothing changed - put the order back the way it was
+			manualDraftOrder = originalOrder;
+			suppressScrollOnRender = true;
+			processSchedule(lastCsvData, lastStartTimeStr, lastEndTimeStr);
+			suppressScrollOnRender = false;
+			alert(direction === 'earlier'
+				? 'This track already has first pick - moving it up won\'t change its time.'
+				: 'This track already has last pick - moving it down won\'t change its time.');
+		}
 	}
 </script>
 </body>
